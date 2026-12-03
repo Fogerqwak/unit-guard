@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# unit-guard: self healing watchdog for the systemd user manager.
+#
+# Sometimes `systemd --user` spins at 100% CPU or its job queue freezes with jobs
+# "waiting" on nothing. Timers stop firing, services never start, nobody notices.
+# Every STEP seconds this checks both signs. If one holds for NEED checks in a row,
+# it saves a diagnostic snapshot, runs `daemon-reexec` (running services keep
+# running) and calls an optional hook so you hear about it.
+set -u
+
+STEP=${UNIT_GUARD_STEP:-30}
+NEED=${UNIT_GUARD_NEED:-4}                       # 4 x 30 s = 2 minutes
+CPU_LIMIT=${UNIT_GUARD_CPU:-50}                  # percent of one core
+LOG=${UNIT_GUARD_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/unit-guard.log}
+HOOK=${UNIT_GUARD_ON_HEAL:-}                     # e.g. a script that pings your phone
+
+# Count "waiting" jobs that wait for no other job: they are stuck.
+# Input: output of `systemctl --user list-jobs --after --no-legend`.
+count_stuck() {
+    awk '
+        /^[0-9]/ { if (id && !blk && st == "waiting") n++; id = $1; st = $4; blk = 0; next }
+        /waiting for job/ { blk = 1 }
+        END { if (id && !blk && st == "waiting") n++; print n + 0 }'
+}
+
+manager_pid() {
+    # Under the user manager our parent is the manager itself.
+    if [ -n "${INVOCATION_ID:-}" ]; then echo "$PPID"; else pgrep -u "$UID" -xo systemd; fi
+}
+
+cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
+
+snapshot() {
+    {
+        echo "===== $(date '+%F %T') $1"
+        timeout 10 systemctl --user list-jobs --after --before 2>&1 | head -40
+        echo "--- journal, last 3 minutes:"
+        journalctl --user --since -3min --no-pager -o short -n 40 2>/dev/null | cut -c1-200
+    } >> "$LOG" 2>&1
+}
+
+main() {
+    mkdir -p "${LOG%/*}"
+    local mgr hz hot=0 stuck=0 prev now pct why
+    mgr=$(manager_pid) || { echo "unit-guard: no systemd user manager found" >&2; exit 1; }
+    hz=$(getconf CLK_TCK)
+    prev=$(cpu_ticks "$mgr")
+    echo "unit-guard: watching manager pid $mgr every ${STEP}s"
+    while sleep "$STEP"; do
+        now=$(cpu_ticks "$mgr"); pct=$(( (now - prev) * 100 / (hz * STEP) )); prev=$now
+        if (( pct > CPU_LIMIT )); then hot=$((hot + 1)); else hot=0; fi
+        if (( $(timeout 10 systemctl --user list-jobs --after --no-legend 2>/dev/null | count_stuck) > 0 ))
+        then stuck=$((stuck + 1)); else stuck=0; fi
+        (( hot >= NEED || stuck >= NEED )) || continue
+
+        why="manager cpu ${pct}% for ${hot} checks, stuck queue for ${stuck} checks"
+        echo "unit-guard: $why, healing"
+        snapshot "$why"
+        timeout 60 systemctl --user daemon-reexec && echo "unit-guard: daemon-reexec ok"
+        [ -n "$HOOK" ] && UNIT_GUARD_REASON="$why" $HOOK
+        mgr=$(manager_pid); hot=0 stuck=0; prev=$(cpu_ticks "$mgr")
+    done
+}
+
+[ "${UNIT_GUARD_LIB:-}" = 1 ] || main

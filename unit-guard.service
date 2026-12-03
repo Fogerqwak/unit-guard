@@ -1,0 +1,10 @@
+[Unit]
+Description=unit-guard: heal a stuck systemd user manager
+
+[Service]
+ExecStart=%h/.local/bin/unit-guard
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
